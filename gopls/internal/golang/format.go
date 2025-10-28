@@ -23,7 +23,6 @@ import (
 	"golang.org/x/tools/gopls/internal/protocol"
 	"golang.org/x/tools/gopls/internal/settings"
 	"golang.org/x/tools/gopls/internal/util/safetoken"
-	"golang.org/x/tools/gopls/internal/util/tokeninternal"
 	"golang.org/x/tools/internal/diff"
 	"golang.org/x/tools/internal/event"
 	"golang.org/x/tools/internal/imports"
@@ -55,12 +54,19 @@ func Format(ctx context.Context, snapshot *cache.Snapshot, fh file.Handle) ([]pr
 	// of Go used to build the LSP server will determine how it formats code.
 	// This should be acceptable for all users, who likely be prompted to rebuild
 	// the LSP server on each Go release.
-	buf := &bytes.Buffer{}
-	fset := tokeninternal.FileSetFor(pgf.Tok)
-	if err := format.Node(buf, fset, pgf.File); err != nil {
-		return nil, err
-	}
-	formatted := buf.String()
+	// buf := &bytes.Buffer{}
+	// fset := tokeninternal.FileSetFor(pgf.Tok)
+	// if err := format.Node(buf, fset, pgf.File); err != nil {
+	// 	return nil, err
+	// }
+	// formatted := buf.String()
+
+	var buf []byte
+	snapshot.RunProcessEnvFunc(ctx, func(ctx context.Context, opts *imports.Options) error {
+		buf, err = computeApplyImportEdits(ctx, pgf, snapshot, opts)
+		return err
+	})
+	formatted := string(buf)
 
 	// Apply additional formatting, if any is supported. Currently, the only
 	// supported additional formatter is gofumpt.
@@ -83,12 +89,13 @@ func Format(ctx context.Context, snapshot *cache.Snapshot, fh file.Handle) ([]pr
 				opts.ModulePath = mi.Path
 			}
 		}
-		b, err := gofumptFormat.Source(buf.Bytes(), opts)
+		b, err := gofumptFormat.Source(buf, opts)
 		if err != nil {
 			return nil, err
 		}
 		formatted = string(b)
 	}
+
 	return computeTextEdits(ctx, pgf, formatted)
 }
 
@@ -106,6 +113,55 @@ func formatSource(ctx context.Context, fh file.Handle) ([]byte, error) {
 type importFix struct {
 	fix   *imports.ImportFix
 	edits []protocol.TextEdit
+}
+
+// computeApplyImportEdits computes a set of edits that perform one or all of the
+// necessary import fixes.
+func computeApplyImportEdits(ctx context.Context, pgf *parsego.File, snapshot *cache.Snapshot, options *imports.Options) ([]byte, error) {
+	goroot := snapshot.View().Folder().Env.GOROOT
+	filename := pgf.URI.Path()
+	src := pgf.Src
+
+	// Build up basic information about the original file.
+	isource, err := imports.NewProcessEnvSource(options.Env, filename, pgf.File.Name.Name)
+	if err != nil {
+		return nil, err
+	}
+	var source imports.Source
+
+	// Keep this in sync with [cache.Session.createView] (see the TODO there: we
+	// should factor out the handling of the ImportsSource setting).
+	switch snapshot.Options().ImportsSource {
+	case settings.ImportsSourceGopls:
+		source = snapshot.NewGoplsSource(isource)
+	case settings.ImportsSourceOff: // for cider, which has no file system
+		source = nil
+	case settings.ImportsSourceGoimports:
+		source = isource
+	}
+	// imports require a current metadata graph
+	// TODO(rfindley): improve the API
+	snapshot.WorkspaceMetadata(ctx) // ignore error
+	fixes, err := imports.FixImports(ctx, filename, src, goroot, options.Env.Logf, source)
+	if err != nil {
+		return nil, err
+	}
+
+	flags := parser.ImportsOnly
+	// if extra {
+	// used all of origData above, use all of it here too
+	flags = 0
+	// }
+
+	fixedData, err := imports.ApplyFixes(fixes, "", src, options, flags)
+	if err != nil {
+		return nil, err
+	}
+
+	if fixedData == nil || fixedData[len(fixedData)-1] != '\n' {
+		fixedData = append(fixedData, '\n') // ApplyFixes may miss the newline, go figure.
+	}
+	return fixedData, err
 }
 
 // allImportsFixes formats f for each possible fix to the imports.
